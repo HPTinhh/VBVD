@@ -72,6 +72,25 @@ def save_accounts(accounts: list[dict[str, str]]) -> None:
     STORE.write_bytes(crypto().encrypt(json.dumps(accounts).encode()))
 
 
+def account_record(alias: str, password: str, refill: RefillIn | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {"alias": alias, "password": password}
+    if refill:
+        record["refill"] = refill.model_dump()
+    return record
+
+
+def cultivation_percent(profile: dict[str, Any]) -> float | None:
+    for key in ("tuvi", "tuVi", "cultivation", "cultivationPercent"):
+        value = profile.get(key)
+        if isinstance(value, (int, float)):
+            return float(value * 100 if 0 <= value <= 1 else value)
+    for current_key, maximum_key in (("exp", "expMax"), ("tuViExp", "tuViExpMax"), ("cultivationExp", "cultivationMax")):
+        current, maximum = profile.get(current_key), profile.get(maximum_key)
+        if isinstance(current, (int, float)) and isinstance(maximum, (int, float)) and maximum > 0:
+            return current / maximum * 100
+    return None
+
+
 class AccountIn(BaseModel):
     alias: str
     password: str
@@ -94,17 +113,19 @@ class StockIn(BaseModel):
 
 
 class Connection:
-    def __init__(self, alias: str, password: str):
+    def __init__(self, alias: str, password: str, saved_refill: dict[str, Any] | None = None):
         self.alias, self.password = alias, password
         self.ws = None
         self.stop = False
         self.online = False
         self.status = "Chưa kết nối"
         self.data: dict[str, Any] = {"alias": alias, "auto": False}
-        self.refill: RefillIn | None = None
+        self.refill: RefillIn | None = RefillIn(**saved_refill) if saved_refill else None
         self.farm_position: dict[str, int] | None = None
         self.returning = False
         self.auto_refill_task: asyncio.Task | None = None
+        if self.refill:
+            self.data["refill"] = self.refill.model_dump()
         self.task = asyncio.create_task(self.run())
 
     async def connect(self):
@@ -176,6 +197,11 @@ class Connection:
             "realm": realm_name(p.get("lv")),
             "hp_potions": p.get("pills", 0),
             "mp_potions": p.get("tonics", 0),
+            "hp_potions_all": [p.get("pills", 0), p.get("healM", 0), p.get("healL", 0)],
+            "mp_potions_all": [p.get("tonics", 0), p.get("manaM", 0), p.get("manaL", 0)],
+            "hp_vault_all": [p.get("work", {}).get("vault", {}).get(k, 0) for k in ("pills", "healM", "healL")],
+            "mp_vault_all": [p.get("work", {}).get("vault", {}).get(k, 0) for k in ("tonics", "manaM", "manaL")],
+            "tuvi_percent": cultivation_percent(p),
             "farm_mode": p.get("mode", self.data.get("farm_mode", 1)),
         })
         player = self.data.get("player", {})
@@ -254,6 +280,14 @@ class Connection:
         self.refill = refill
         self.data["refill"] = {"hp_enabled": refill.hp_enabled, "mp_enabled": refill.mp_enabled,
                                 "hp_amount": refill.hp_amount, "mp_amount": refill.mp_amount}
+
+    def save_refill(self) -> None:
+        accounts = load_accounts()
+        for record in accounts:
+            if record.get("alias") == self.alias:
+                record["refill"] = self.refill.model_dump() if self.refill else None
+                save_accounts(accounts)
+                return
 
     async def buy_store_potions(self, request: StockIn) -> None:
         if request.kind not in ("hp", "mp") or not 1 <= request.amount <= 60:
@@ -355,7 +389,12 @@ class Connection:
         stock_key = ["pills", "tonics", "healM", "manaM", "healL", "manaL"][medicine_index]
         vault = int(profile.get("work", {}).get("vault", {}).get(stock_key, 0) or 0)
         current = int(profile.get(stock_key, 0) or 0)
-        if current or vault:
+        if current >= 60:
+            return
+        if vault:
+            take = min(60 - current, vault)
+            await self.ws.send(packet("work", cmd="take", i=work_index, value=take))
+            self.data["stock_status"] = f"Đã rút {take} bình {kind.upper()} từ kho, mục tiêu túi 60"
             return
         price = [10, 35, 100][dose_index]
         coins = int(profile.get("coins", 0) or 0)
@@ -409,7 +448,7 @@ async def startup():
     # Reconnect saved profiles after a service restart. The encrypted store is
     # local to this service and never exposes passwords through the API.
     for saved in load_accounts():
-        connections[saved["alias"]] = Connection(saved["alias"], saved["password"])
+        connections[saved["alias"]] = Connection(saved["alias"], saved["password"], saved.get("refill"))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -430,7 +469,8 @@ async def login(body: AccountIn):
         await connections[body.alias].close()
     if body.save:
         accounts = [x for x in load_accounts() if x["alias"] != body.alias]
-        accounts.append({"alias": body.alias, "password": body.password})
+        previous = next((x for x in load_accounts() if x.get("alias") == body.alias), None)
+        accounts.append(account_record(body.alias, body.password, RefillIn(**previous["refill"]) if previous and previous.get("refill") else None))
         save_accounts(accounts)
     connections[body.alias] = Connection(body.alias, body.password)
     return {"ok": True, "alias": body.alias}
@@ -500,6 +540,7 @@ async def refill(alias: str, body: RefillIn):
         raise HTTPException(404, "Tài khoản chưa được mở")
     try:
         conn.configure_refill(body)
+        conn.save_refill()
         await conn.send_home(body)
         await conn.set_refill_sizes(body)
     except RuntimeError as exc:
@@ -544,8 +585,17 @@ const MAPS=['Thê Hà','Nguyên Thính Tùng','Khe Lạc Anh','Thung lũng Đo�
   $('form').onsubmit=e=>{e.preventDefault();login($('alias').value.trim(),$('password').value,$('save').checked)};window.farm=async(a,m)=>{try{await api('/api/farm/'+encodeURIComponent(a)+'/'+m,{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.farmOff=async a=>{try{await api('/api/auto/'+encodeURIComponent(a)+'/false',{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.refill=async a=>{try{await api('/api/refill/'+encodeURIComponent(a),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hp_size:+$('hp-size-'+a).value,mp_size:+$('mp-size-'+a).value,return_to_farm:true})});poll(a)}catch(e){alert(e.message)}};window.removeAccount=async a=>{if(!confirm('Xóa profile auto login của '+a+' và đóng kết nối?'))return;await api('/api/accounts/'+encodeURIComponent(a),{method:'DELETE'});refreshAccounts()};window.goMap=async a=>{let i=$('travel-'+a).value;try{await api('/api/go/'+encodeURIComponent(a)+'/'+i,{method:'POST'});$('status-'+a).textContent='Đã gửi lệnh di chuyển tới '+MAPS[i]+'; đang chờ server cập nhật vị trí';poll(a)}catch(e){alert(e.message)}};setInterval(()=>aliases.forEach(poll),2500);setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString('vi-VN'),1000);refreshAccounts();
  </script></body></html>'''
 
-# Compact dashboard override. Keeping the markup here avoids a separate frontend build.
+# Final compact dashboard with a modal for refill settings.
 INDEX_HTML = r'''<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VBVD Control</title><style>
+:root{color-scheme:dark;--card:#102633;--line:#2b5263;--gold:#edc46c;--muted:#9bb5bf;--green:#70e3a0}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 10% 0,#1d4858,#08131b 55%);font:13px system-ui;color:#edf7f8}main{max-width:1180px;margin:auto;padding:18px 12px}.head{display:flex;justify-content:space-between;margin-bottom:12px}.head h1{margin:0;color:var(--gold);font-size:22px}.muted,small,label{color:var(--muted)}.layout{display:grid;grid-template-columns:235px 1fr;gap:12px}.card,.account{background:#102633ed;border:1px solid var(--line);border-radius:12px;padding:12px;box-shadow:0 10px 28px #0005}h2,h3{margin:0 0 9px}.saved{display:grid;gap:5px;margin-bottom:10px}.saved button{text-align:left}input,select,button{width:100%;border:1px solid var(--line);border-radius:7px;background:#091923;color:#eef;padding:7px;font:inherit}button{cursor:pointer;background:#194456}button:hover{filter:brightness(1.15)}button.gold{background:#896225;border-color:#dfb653;font-weight:700}.accountgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:10px}.account header{display:flex;justify-content:space-between;align-items:start}.account h2{font-size:17px;color:var(--gold)}.badge{padding:3px 6px;border-radius:99px;background:#293742;color:var(--muted);font-size:11px}.badge.online{background:#164c38;color:var(--green)}.mini{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin:9px 0}.fact{border:1px solid #244858;border-radius:7px;padding:6px;background:#0b1d28}.fact small{display:block;font-size:10px}.value{color:#f8d987;font-weight:700;overflow-wrap:anywhere}.section{border-top:1px solid #244858;margin-top:9px;padding-top:9px}.section h3{font-size:12px;color:var(--gold)}.actions,.travel{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px}.travel{grid-template-columns:1fr auto}.travel button{width:auto}.potions{width:100%;border-collapse:collapse;font-size:11px;margin:5px 0}.potions td,.potions th{padding:3px;text-align:center;border-bottom:1px solid #244858}.potions th:first-child,.potions td:first-child{text-align:left;color:var(--muted)}.icon{width:auto;background:#512e38}.status{min-height:17px;color:var(--muted);font-size:11px}.modal{display:none;position:fixed;inset:0;background:#0009;align-items:center;justify-content:center;padding:15px}.modal.open{display:flex}.modalbox{width:min(420px,100%);background:#102633;border:1px solid var(--line);border-radius:12px;padding:15px}.modalhead{display:flex;justify-content:space-between}.modalhead button{width:auto}.row{display:grid;grid-template-columns:1fr 85px;gap:7px;align-items:center;margin:8px 0}.row input[type=checkbox]{width:auto} @media(max-width:700px){.layout{grid-template-columns:1fr}.mini{grid-template-columns:repeat(2,1fr)}}
+</style></head><body><main><header class="head"><div><h1>Vạn Binh Vấn Đạo</h1><span class="muted">VBVD · <span id="clock"></span></span></div></header><div class="layout"><aside class="card"><h2>Mở tài khoản</h2><div id="saved" class="saved"></div><form id="form"><label>Tài khoản</label><input id="alias" required autocomplete="username"><label>Mật khẩu</label><input id="password" type="password" required autocomplete="current-password"><label><input id="save" type="checkbox" checked style="width:auto"> Lưu profile mã hóa</label><button class="gold" type="submit">Đăng nhập</button></form><p id="notice" class="status"></p></aside><section id="accounts" class="accountgrid"><div class="card">Chưa có tài khoản.</div></section></div></main><div id="modal" class="modal"><div class="modalbox"><div class="modalhead"><h2>Setting HP / MP</h2><button onclick="closeModal()">X</button></div><p class="muted">Khi túi hết, bot rút từ kho tối đa 60 trước. Chỉ mua khi túi và kho cùng hết.</p><div class="row"><label><input id="set-hp-on" type="checkbox"> Tự động HP</label><input id="set-hp-amount" type="number" min="1" max="60" value="60"></div><div class="row"><label><input id="set-mp-on" type="checkbox"> Tự động MP</label><input id="set-mp-amount" type="number" min="1" max="60" value="60"></div><div class="row"><select id="set-hp-size"><option value="0">HP nhỏ</option><option value="1">HP vừa</option><option value="2">HP lớn</option></select><select id="set-mp-size"><option value="0">MP nhỏ</option><option value="1">MP vừa</option><option value="2">MP lớn</option></select></div><button class="gold" onclick="saveRefill()">Lưu setting</button><p id="modal-status" class="status"></p></div></div><script>
+const MAPS=['Thê Hà','Nguyên Thính Tùng','Khe Lạc Anh','Thung lũng Đoạn Bia','Bến Hồng Liên','Núi Long Miên','Đồi Trà Vụ','Đầm Nạp Y','Hang Hồi Thanh','Trấn Chiếu Xuyên','Mỏ Phong Sa','Hẻm Nghịch Lưu','Thành Hà Lĩnh','Hang Phục Long','Hang Trầm Mặc','Hang Ngẫu Tâm','Hang Bách Mật','Vực Vạn Đăng','Đảo Lơ Lửng','Vườn Giới Tử','Lò Gốm Tỉnh Từ'];let aliases=[],selected='';const $=id=>document.getElementById(id);const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function api(u,o){let r=await fetch(u,o),x=await r.json();if(!r.ok)throw Error(x.detail||'Máy chủ báo lỗi');return x}
+async function refresh(){let xs=await api('/api/accounts');aliases=xs.map(x=>x.alias);$('saved').innerHTML=xs.length?'<h3>Profiles</h3>'+xs.map(x=>`<button onclick="useSaved('${esc(x.alias)}')">${esc(x.alias)} ${x.online?'· online':''}</button>`).join(''):'';$('accounts').innerHTML=xs.length?xs.map(card).join(''):'<div class="card">Chưa có tài khoản.</div>';xs.forEach(x=>poll(x.alias))}function card(x){let a=esc(x.alias);return `<article class="account"><header><h2>${a}</h2><div><span id="badge-${a}" class="badge">Chờ</span> <button class="icon" onclick="removeAccount('${a}')">X</button></div></header><div class="mini"><div class="fact"><small>Nhân vật</small><b id="char-${a}">-</b></div><div class="fact"><small>Tử vi</small><b id="tuvi-${a}">-</b></div><div class="fact"><small>Tu vi</small><b id="level-${a}">-</b></div><div class="fact"><small>Linh thạch</small><b id="coins-${a}">-</b></div><div class="fact"><small>Map</small><b id="map-${a}">-</b></div><div class="fact"><small>Auto</small><b id="auto-${a}">-</b></div></div><table class="potions"><tr><th></th><th>Nhỏ</th><th>Vừa</th><th>Lớn</th></tr><tr><td>Túi HP</td><td id="hp0-${a}">0</td><td id="hp1-${a}">0</td><td id="hp2-${a}">0</td></tr><tr><td>Túi MP</td><td id="mp0-${a}">0</td><td id="mp1-${a}">0</td><td id="mp2-${a}">0</td></tr><tr><td>Kho HP</td><td id="vhp0-${a}">0</td><td id="vhp1-${a}">0</td><td id="vhp2-${a}">0</td></tr><tr><td>Kho MP</td><td id="vmp0-${a}">0</td><td id="vmp1-${a}">0</td><td id="vmp2-${a}">0</td></tr></table><div class="section"><h3>Auto Farm</h3><div class="actions"><button id="near-${a}" class="gold" onclick="farm('${a}',1)">Gần nhất</button><button id="here-${a}" class="gold" onclick="farm('${a}',2)">Tại chỗ</button></div><button id="off-${a}" onclick="farmOff('${a}')">Tắt Auto</button></div><div class="section"><button class="gold" onclick="openModal('${a}')">Setting tự mua HP / MP</button></div><div class="section"><div class="travel"><select id="travel-${a}">${MAPS.map((m,i)=>`<option value="${i}">${i+1}. ${m}</option>`).join('')}</select><button onclick="goMap('${a}')">Đi tới</button></div></div><p id="status-${a}" class="status"></p></article>`}
+function draw(x){let a=x.alias,b=$('badge-'+a);if(!b)return;b.textContent=x.online?'Online':'Offline';b.className='badge '+(x.online?'online':'');$('char-'+a).textContent=x.character||'-';$('tuvi-'+a).textContent=x.tuvi_percent==null?'-':Number(x.tuvi_percent).toFixed(2)+'%';$('level-'+a).textContent=x.realm||'-';$('coins-'+a).textContent=Number(x.coins||0).toLocaleString('vi-VN');$('map-'+a).textContent=x.map||'-';$('auto-'+a).textContent=x.auto?'Bật':'Tắt';[['hp',x.hp_potions_all],['mp',x.mp_potions_all],['vhp',x.hp_vault_all],['vmp',x.mp_vault_all]].forEach(([k,v])=>(v||[0,0,0]).forEach((n,i)=>$(''+k+i+'-'+a).textContent=n||0));$('status-'+a).textContent=x.stock_status||x.travel_status||x.status||'';$('near-'+a).disabled=!x.online;$('here-'+a).disabled=!x.online;$('off-'+a).disabled=!x.online||!x.auto;if(x.refill&&selected===a){$('set-hp-on').checked=x.refill.hp_enabled;$('set-mp-on').checked=x.refill.mp_enabled;$('set-hp-amount').value=x.refill.hp_amount||60;$('set-mp-amount').value=x.refill.mp_amount||60;$('set-hp-size').value=x.hp_size??0;$('set-mp-size').value=x.mp_size??0}}
+async function poll(a){try{draw(await api('/api/state/'+encodeURIComponent(a)))}catch(e){let s=$('status-'+a);if(s)s.textContent=e.message}}async function login(a,p,save){try{await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({alias:a,password:p,save})});refresh()}catch(e){$('notice').textContent=e.message}}$('form').onsubmit=e=>{e.preventDefault();login($('alias').value.trim(),$('password').value,$('save').checked)};window.useSaved=async a=>{let p=prompt('Mật khẩu cho '+a);if(p)login(a,p,true)};window.farm=async(a,m)=>{try{await api('/api/farm/'+encodeURIComponent(a)+'/'+m,{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.farmOff=async a=>{try{await api('/api/auto/'+encodeURIComponent(a)+'/false',{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.openModal=a=>{selected=a;$('modal').classList.add('open');poll(a)};window.closeModal=()=>{selected='';$('modal').classList.remove('open')};window.saveRefill=async()=>{try{await api('/api/refill/'+encodeURIComponent(selected),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hp_size:+$('set-hp-size').value,mp_size:+$('set-mp-size').value,return_to_farm:true,hp_enabled:$('set-hp-on').checked,mp_enabled:$('set-mp-on').checked,hp_amount:+$('set-hp-amount').value,mp_amount:+$('set-mp-amount').value})});$('modal-status').textContent='Đã lưu setting';poll(selected)}catch(e){$('modal-status').textContent=e.message}};window.removeAccount=async a=>{if(confirm('Xóa profile?')){await api('/api/accounts/'+encodeURIComponent(a),{method:'DELETE'});refresh()}};window.goMap=async a=>{try{await api('/api/go/'+encodeURIComponent(a)+'/'+$('travel-'+a).value,{method:'POST'});poll(a)}catch(e){alert(e.message)}};setInterval(()=>aliases.forEach(poll),2500);setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString('vi-VN'),1000);refresh();</script></body></html>'''
+
+# Legacy compact dashboard kept for reference. The modal dashboard above is the active page.
+LEGACY_HTML = r'''<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VBVD Control</title><style>
 :root{color-scheme:dark;--bg:#08131b;--card:#102633;--line:#2b5263;--gold:#edc46c;--muted:#9bb5bf;--green:#70e3a0;--red:#ff9d9d}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 10% 0,#1d4858,#08131b 55%);font:15px system-ui;color:#edf7f8}main{max-width:1240px;margin:auto;padding:24px 16px}.head{display:flex;justify-content:space-between;margin-bottom:16px}.head h1{margin:0;color:var(--gold);font-size:27px}.muted,label,small{color:var(--muted)}.layout{display:grid;grid-template-columns:280px 1fr;gap:16px}.card,.account{background:#102633ed;border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 14px 38px #0005}h2,h3{margin:0 0 12px}.saved{display:grid;gap:7px;margin-bottom:14px}.saved button{text-align:left}input,select,button{width:100%;border:1px solid var(--line);border-radius:9px;background:#091923;color:#eef;padding:10px;font:inherit}button{cursor:pointer;background:#194456}button:hover{filter:brightness(1.15)}button.gold{background:#896225;border-color:#dfb653;font-weight:700}.accountgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(350px,1fr));gap:14px}.account header{display:flex;justify-content:space-between;align-items:start}.account header h2{color:var(--gold)}.badge{padding:5px 8px;border-radius:99px;background:#293742;color:var(--muted);font-size:12px}.badge.online{background:#164c38;color:var(--green)}.mini{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin:12px 0}.fact{border:1px solid #244858;border-radius:9px;padding:8px;background:#0b1d28}.fact small{display:block;margin-bottom:3px}.value{color:#f8d987;font-weight:700;overflow-wrap:anywhere}.section{border-top:1px solid #244858;margin-top:14px;padding-top:12px}.section h3{font-size:14px;color:var(--gold)}.actions,.travel,.dose,.checkrow{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.travel{grid-template-columns:1fr auto}.travel button{width:auto}.checkrow{align-items:center}.checkrow label{margin:0}.checkrow input{width:auto}.icon{width:auto;padding:6px 10px;background:#512e38;border-color:#91505b}.status{min-height:20px;color:var(--muted)}.error{color:var(--red)}@media(max-width:760px){.layout{grid-template-columns:1fr}.mini{grid-template-columns:repeat(2,1fr)}.accountgrid{grid-template-columns:1fr}}
 </style></head><body><main><header class="head"><div><h1>Vạn Binh Vấn Đạo</h1><div class="muted">Bảng điều khiển gọn · <span id="clock"></span></div></div></header><div class="layout"><aside class="card"><h2>Mở tài khoản</h2><div id="saved" class="saved"></div><form id="form"><label>Tên tài khoản</label><input id="alias" required autocomplete="username" placeholder="Ví dụ: betrau2"><label>Mật khẩu</label><input id="password" type="password" required autocomplete="current-password"><label><input id="save" type="checkbox" checked style="width:auto"> Lưu profile mã hóa</label><button class="gold" type="submit">Đăng nhập và giữ online</button></form><p id="notice" class="status"></p></aside><section id="accounts" class="accountgrid"><div class="card">Chưa có tài khoản đang chạy.</div></section></div></main><script>
 const MAPS=['Thê Hà','Nguyên Thính Tùng','Khe Lạc Anh','Thung lũng Đoạn Bia','Bến Hồng Liên','Núi Long Miên','Đồi Trà Vụ','Đầm Nạp Y','Hang Hồi Thanh','Trấn Chiếu Xuyên','Mỏ Phong Sa','Hẻm Nghịch Lưu','Thành Hà Lĩnh','Hang Phục Long','Hang Trầm Mặc','Hang Ngẫu Tâm','Hang Bách Mật','Vực Vạn Đăng','Đảo Lơ Lửng','Vườn Giới Tử','Lò Gốm Tỉnh Từ'];let aliases=[];const $=id=>document.getElementById(id);const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function api(u,o){let r=await fetch(u,o),x=await r.json();if(!r.ok)throw Error(x.detail||'Máy chủ báo lỗi');return x}
