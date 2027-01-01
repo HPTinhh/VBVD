@@ -91,10 +91,17 @@ def cultivation_percent(profile: dict[str, Any]) -> float | None:
     return None
 
 
+def normalize_purchase_amount(value: int) -> int:
+    if not 1 <= value <= 120:
+        raise ValueError("Số lượng phải từ 1 đến 120")
+    return value
+
+
 class AccountIn(BaseModel):
     alias: str
     password: str
     save: bool = True
+    channel: int | None = None
 
 
 class RefillIn(BaseModel):
@@ -113,7 +120,7 @@ class StockIn(BaseModel):
 
 
 class Connection:
-    def __init__(self, alias: str, password: str, saved_refill: dict[str, Any] | None = None):
+    def __init__(self, alias: str, password: str, saved_refill: dict[str, Any] | None = None, preferred_channel: int | None = None):
         self.alias, self.password = alias, password
         self.ws = None
         self.stop = False
@@ -124,8 +131,11 @@ class Connection:
         self.farm_position: dict[str, int] | None = None
         self.returning = False
         self.auto_refill_task: asyncio.Task | None = None
+        self.preferred_channel = preferred_channel if preferred_channel in (1, 2) else None
         if self.refill:
             self.data["refill"] = self.refill.model_dump()
+            self.data["hp_size"] = self.refill.hp_size
+            self.data["mp_size"] = self.refill.mp_size
         self.task = asyncio.create_task(self.run())
 
     async def connect(self):
@@ -135,7 +145,8 @@ class Connection:
         if not token:
             raise RuntimeError(str(login.get("error", "Không nhận được token đăng nhập")))
         slot = login.get("active") or (login.get("slots") or [{}])[0].get("slot") or 1
-        channel = login.get("playing") or (login.get("slots") or [{}])[0].get("channel") or 1
+        channel = self.preferred_channel or login.get("playing") or (login.get("slots") or [{}])[0].get("channel") or 1
+        self.data["channel"] = channel
         async with websockets.connect(WS_URL, origin=ORIGIN, additional_headers={"User-Agent": USER_AGENT}, open_timeout=15, close_timeout=5) as ws:
             self.ws = ws
             await ws.send(packet("hello", token=token, artsVersion=4, battleVersion=1, takeover=True, slot=slot, channel=channel, sight=None))
@@ -202,6 +213,7 @@ class Connection:
             "hp_vault_all": [p.get("work", {}).get("vault", {}).get(k, 0) for k in ("pills", "healM", "healL")],
             "mp_vault_all": [p.get("work", {}).get("vault", {}).get(k, 0) for k in ("tonics", "manaM", "manaL")],
             "tuvi_percent": cultivation_percent(p),
+            "tuvi_remaining": None if cultivation_percent(p) is None else max(0, 100 - cultivation_percent(p)),
             "farm_mode": p.get("mode", self.data.get("farm_mode", 1)),
         })
         player = self.data.get("player", {})
@@ -273,13 +285,14 @@ class Connection:
         self.data["mp_size"] = refill.mp_size
 
     def configure_refill(self, refill: RefillIn) -> None:
-        if refill.hp_enabled and not 1 <= refill.hp_amount <= 60:
-            raise RuntimeError("Số lượng HP phải từ 1 đến 60")
-        if refill.mp_enabled and not 1 <= refill.mp_amount <= 60:
-            raise RuntimeError("Số lượng MP phải từ 1 đến 60")
+        if refill.hp_enabled and not 1 <= refill.hp_amount <= 120:
+            raise RuntimeError("Số lượng HP phải từ 1 đến 120")
+        if refill.mp_enabled and not 1 <= refill.mp_amount <= 120:
+            raise RuntimeError("Số lượng MP phải từ 1 đến 120")
         self.refill = refill
-        self.data["refill"] = {"hp_enabled": refill.hp_enabled, "mp_enabled": refill.mp_enabled,
-                                "hp_amount": refill.hp_amount, "mp_amount": refill.mp_amount}
+        self.data["refill"] = refill.model_dump()
+        self.data["hp_size"] = refill.hp_size
+        self.data["mp_size"] = refill.mp_size
 
     def save_refill(self) -> None:
         accounts = load_accounts()
@@ -290,8 +303,12 @@ class Connection:
                 return
 
     async def buy_store_potions(self, request: StockIn) -> None:
-        if request.kind not in ("hp", "mp") or not 1 <= request.amount <= 60:
-            raise RuntimeError("Loại bình hoặc số lượng không hợp lệ (1-60)")
+        if request.kind not in ("hp", "mp"):
+            raise RuntimeError("Loại bình không hợp lệ")
+        try:
+            normalize_purchase_amount(request.amount)
+        except ValueError as exc:
+            raise RuntimeError(str(exc))
         if not self.ws or not self.online:
             raise RuntimeError("Tài khoản chưa online")
         profile = self.data.get("profile", {})
@@ -302,22 +319,26 @@ class Connection:
         work_index = 5 + medicine_index
         price = [10, 35, 100][dose_index]
 
-        current = int(profile.get(stock_key, 0) or 0)
-        if current:
-            await self.ws.send(packet("work", cmd="store", i=work_index, value=current))
-            await asyncio.sleep(0.7)
-        profile = self.data.get("profile", {})
-        coins = int(profile.get("coins", 0) or 0)
-        count = min(request.amount, coins // price)
-        if count <= 0:
-            raise RuntimeError("Không đủ linh thạch để mua")
-        await self.ws.send(packet("buy", i=1 if is_mp else 0, cmd="remote", slot=dose_index, value=count * price))
-        await asyncio.sleep(0.9)
-        profile = self.data.get("profile", {})
-        bought = int(profile.get(stock_key, 0) or 0)
-        if bought:
-            await self.ws.send(packet("work", cmd="store", i=work_index, value=bought))
-            await asyncio.sleep(0.7)
+        remaining = request.amount
+        while remaining:
+            profile = self.data.get("profile", {})
+            current = int(profile.get(stock_key, 0) or 0)
+            if current:
+                await self.ws.send(packet("work", cmd="store", i=work_index, value=current))
+                await asyncio.sleep(0.7)
+            profile = self.data.get("profile", {})
+            coins = int(profile.get("coins", 0) or 0)
+            count = min(60, remaining, coins // price)
+            if count <= 0:
+                raise RuntimeError("Không đủ linh thạch để mua")
+            await self.ws.send(packet("buy", i=1 if is_mp else 0, cmd="remote", slot=dose_index, value=count * price))
+            await asyncio.sleep(0.9)
+            profile = self.data.get("profile", {})
+            bought = int(profile.get(stock_key, 0) or 0)
+            if bought:
+                await self.ws.send(packet("work", cmd="store", i=work_index, value=bought))
+                await asyncio.sleep(0.7)
+            remaining -= count
 
         profile = self.data.get("profile", {})
         vault = int(profile.get("work", {}).get("vault", {}).get(stock_key, 0) or 0)
@@ -380,7 +401,7 @@ class Connection:
                 await asyncio.sleep(15)
 
     async def buy_when_empty(self, kind: str, amount: int) -> None:
-        if not 1 <= amount <= 60 or not self.ws or not self.online:
+        if not 1 <= amount <= 120 or not self.ws or not self.online:
             return
         profile = self.data.get("profile", {})
         is_mp = kind == "mp"
@@ -391,17 +412,29 @@ class Connection:
         current = int(profile.get(stock_key, 0) or 0)
         if current >= 60:
             return
-        if vault:
+        if vault and current < 60:
             take = min(60 - current, vault)
             await self.ws.send(packet("work", cmd="take", i=work_index, value=take))
             self.data["stock_status"] = f"Đã rút {take} bình {kind.upper()} từ kho, mục tiêu túi 60"
             return
         price = [10, 35, 100][dose_index]
         coins = int(profile.get("coins", 0) or 0)
-        count = min(amount, coins // price)
+        count = min(60, amount, coins // price)
         if count <= 0:
             return
         await self.ws.send(packet("buy", i=1 if is_mp else 0, cmd="remote", slot=dose_index, value=count * price))
+        await asyncio.sleep(0.9)
+        if amount > 60:
+            profile = self.data.get("profile", {})
+            bought = int(profile.get(stock_key, 0) or 0)
+            if bought:
+                await self.ws.send(packet("work", cmd="store", i=work_index, value=bought))
+                await asyncio.sleep(0.7)
+                profile = self.data.get("profile", {})
+                coins = int(profile.get("coins", 0) or 0)
+                second = min(60, amount - 60, coins // price)
+                if second:
+                    await self.ws.send(packet("buy", i=1 if is_mp else 0, cmd="remote", slot=dose_index, value=second * price))
         self.data["stock_status"] = f"Tự mua {count} bình {kind.upper()} khi túi và kho đã hết"
 
     async def close(self):
@@ -448,7 +481,7 @@ async def startup():
     # Reconnect saved profiles after a service restart. The encrypted store is
     # local to this service and never exposes passwords through the API.
     for saved in load_accounts():
-        connections[saved["alias"]] = Connection(saved["alias"], saved["password"], saved.get("refill"))
+        connections[saved["alias"]] = Connection(saved["alias"], saved["password"], saved.get("refill"), saved.get("channel"))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -467,12 +500,17 @@ async def accounts():
 async def login(body: AccountIn):
     if body.alias in connections:
         await connections[body.alias].close()
+    previous = next((x for x in load_accounts() if x.get("alias") == body.alias), None)
+    record = account_record(body.alias, body.password, RefillIn(**previous["refill"]) if previous and previous.get("refill") else None)
     if body.save:
         accounts = [x for x in load_accounts() if x["alias"] != body.alias]
-        previous = next((x for x in load_accounts() if x.get("alias") == body.alias), None)
-        accounts.append(account_record(body.alias, body.password, RefillIn(**previous["refill"]) if previous and previous.get("refill") else None))
+        if body.channel in (1, 2):
+            record["channel"] = body.channel
+        elif previous and previous.get("channel") in (1, 2):
+            record["channel"] = previous["channel"]
+        accounts.append(record)
         save_accounts(accounts)
-    connections[body.alias] = Connection(body.alias, body.password)
+    connections[body.alias] = Connection(body.alias, body.password, record.get("refill"), record.get("channel"))
     return {"ok": True, "alias": body.alias}
 
 
@@ -572,6 +610,25 @@ async def go(alias: str, map_id: int):
     return {"ok": True, "map": MAPS[map_id]}
 
 
+@app.post("/api/channel/{alias}/{channel}")
+async def change_channel(alias: str, channel: int):
+    if channel not in (1, 2):
+        raise HTTPException(400, "Kênh chỉ có 1 hoặc 2")
+    conn = connections.get(alias)
+    if not conn:
+        raise HTTPException(404, "Tài khoản chưa được mở")
+    conn.preferred_channel = channel
+    records = load_accounts()
+    for record in records:
+        if record.get("alias") == alias:
+            record["channel"] = channel
+            save_accounts(records)
+            break
+    await conn.close()
+    connections[alias] = Connection(alias, conn.password, conn.refill.model_dump() if conn.refill else None, channel)
+    return {"ok": True, "channel": channel}
+
+
 INDEX_HTML = r'''<!doctype html>
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VBVD · Điều khiển tài khoản</title>
 <style>
@@ -593,6 +650,17 @@ const MAPS=['Thê Hà','Nguyên Thính Tùng','Khe Lạc Anh','Thung lũng Đo�
 async function refresh(){let xs=await api('/api/accounts');aliases=xs.map(x=>x.alias);$('saved').innerHTML=xs.length?'<h3>Profiles</h3>'+xs.map(x=>`<button onclick="useSaved('${esc(x.alias)}')">${esc(x.alias)} ${x.online?'· online':''}</button>`).join(''):'';$('accounts').innerHTML=xs.length?xs.map(card).join(''):'<div class="card">Chưa có tài khoản.</div>';xs.forEach(x=>poll(x.alias))}function card(x){let a=esc(x.alias);return `<article class="account"><header><h2>${a}</h2><div><span id="badge-${a}" class="badge">Chờ</span> <button class="icon" onclick="removeAccount('${a}')">X</button></div></header><div class="mini"><div class="fact"><small>Nhân vật</small><b id="char-${a}">-</b></div><div class="fact"><small>Tử vi</small><b id="tuvi-${a}">-</b></div><div class="fact"><small>Tu vi</small><b id="level-${a}">-</b></div><div class="fact"><small>Linh thạch</small><b id="coins-${a}">-</b></div><div class="fact"><small>Map</small><b id="map-${a}">-</b></div><div class="fact"><small>Auto</small><b id="auto-${a}">-</b></div></div><table class="potions"><tr><th></th><th>Nhỏ</th><th>Vừa</th><th>Lớn</th></tr><tr><td>Túi HP</td><td id="hp0-${a}">0</td><td id="hp1-${a}">0</td><td id="hp2-${a}">0</td></tr><tr><td>Túi MP</td><td id="mp0-${a}">0</td><td id="mp1-${a}">0</td><td id="mp2-${a}">0</td></tr><tr><td>Kho HP</td><td id="vhp0-${a}">0</td><td id="vhp1-${a}">0</td><td id="vhp2-${a}">0</td></tr><tr><td>Kho MP</td><td id="vmp0-${a}">0</td><td id="vmp1-${a}">0</td><td id="vmp2-${a}">0</td></tr></table><div class="section"><h3>Auto Farm</h3><div class="actions"><button id="near-${a}" class="gold" onclick="farm('${a}',1)">Gần nhất</button><button id="here-${a}" class="gold" onclick="farm('${a}',2)">Tại chỗ</button></div><button id="off-${a}" onclick="farmOff('${a}')">Tắt Auto</button></div><div class="section"><button class="gold" onclick="openModal('${a}')">Setting tự mua HP / MP</button></div><div class="section"><div class="travel"><select id="travel-${a}">${MAPS.map((m,i)=>`<option value="${i}">${i+1}. ${m}</option>`).join('')}</select><button onclick="goMap('${a}')">Đi tới</button></div></div><p id="status-${a}" class="status"></p></article>`}
 function draw(x){let a=x.alias,b=$('badge-'+a);if(!b)return;b.textContent=x.online?'Online':'Offline';b.className='badge '+(x.online?'online':'');$('char-'+a).textContent=x.character||'-';$('tuvi-'+a).textContent=x.tuvi_percent==null?'-':Number(x.tuvi_percent).toFixed(2)+'%';$('level-'+a).textContent=x.realm||'-';$('coins-'+a).textContent=Number(x.coins||0).toLocaleString('vi-VN');$('map-'+a).textContent=x.map||'-';$('auto-'+a).textContent=x.auto?'Bật':'Tắt';[['hp',x.hp_potions_all],['mp',x.mp_potions_all],['vhp',x.hp_vault_all],['vmp',x.mp_vault_all]].forEach(([k,v])=>(v||[0,0,0]).forEach((n,i)=>$(''+k+i+'-'+a).textContent=n||0));$('status-'+a).textContent=x.stock_status||x.travel_status||x.status||'';$('near-'+a).disabled=!x.online;$('here-'+a).disabled=!x.online;$('off-'+a).disabled=!x.online||!x.auto;if(x.refill&&selected===a){$('set-hp-on').checked=x.refill.hp_enabled;$('set-mp-on').checked=x.refill.mp_enabled;$('set-hp-amount').value=x.refill.hp_amount||60;$('set-mp-amount').value=x.refill.mp_amount||60;$('set-hp-size').value=x.hp_size??0;$('set-mp-size').value=x.mp_size??0}}
 async function poll(a){try{draw(await api('/api/state/'+encodeURIComponent(a)))}catch(e){let s=$('status-'+a);if(s)s.textContent=e.message}}async function login(a,p,save){try{await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({alias:a,password:p,save})});refresh()}catch(e){$('notice').textContent=e.message}}$('form').onsubmit=e=>{e.preventDefault();login($('alias').value.trim(),$('password').value,$('save').checked)};window.useSaved=async a=>{let p=prompt('Mật khẩu cho '+a);if(p)login(a,p,true)};window.farm=async(a,m)=>{try{await api('/api/farm/'+encodeURIComponent(a)+'/'+m,{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.farmOff=async a=>{try{await api('/api/auto/'+encodeURIComponent(a)+'/false',{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.openModal=a=>{selected=a;$('modal').classList.add('open');poll(a)};window.closeModal=()=>{selected='';$('modal').classList.remove('open')};window.saveRefill=async()=>{try{await api('/api/refill/'+encodeURIComponent(selected),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hp_size:+$('set-hp-size').value,mp_size:+$('set-mp-size').value,return_to_farm:true,hp_enabled:$('set-hp-on').checked,mp_enabled:$('set-mp-on').checked,hp_amount:+$('set-hp-amount').value,mp_amount:+$('set-mp-amount').value})});$('modal-status').textContent='Đã lưu setting';poll(selected)}catch(e){$('modal-status').textContent=e.message}};window.removeAccount=async a=>{if(confirm('Xóa profile?')){await api('/api/accounts/'+encodeURIComponent(a),{method:'DELETE'});refresh()}};window.goMap=async a=>{try{await api('/api/go/'+encodeURIComponent(a)+'/'+$('travel-'+a).value,{method:'POST'});poll(a)}catch(e){alert(e.message)}};setInterval(()=>aliases.forEach(poll),2500);setInterval(()=>$('clock').textContent=new Date().toLocaleTimeString('vi-VN'),1000);refresh();</script></body></html>'''
+
+# Apply small active-dashboard compatibility additions without duplicating the long inline template.
+INDEX_HTML = INDEX_HTML.replace('max="60" value="60"', 'max="120" value="60"')
+INDEX_HTML = INDEX_HTML.replace('<div class="fact"><small>Tử vi</small><b id="tuvi-${a}">-</b></div>', '<div class="fact"><small>Còn đến bậc</small><b id="tuvi-${a}">-</b></div>')
+INDEX_HTML = INDEX_HTML.replace('<div class="fact"><small>Tu vi</small><b id="level-${a}">-</b></div>', '<div class="fact"><small>Cấp hiện tại</small><b id="level-${a}">-</b></div>')
+INDEX_HTML = INDEX_HTML.replace('<div class="fact"><small>Auto</small><b id="auto-${a}">-</b></div></div><table', '<div class="fact"><small>Auto</small><b id="auto-${a}">-</b></div><div class="fact"><small>Tọa độ</small><b id="pos-${a}">-</b></div><div class="fact"><small>Kênh</small><b id="channel-${a}">-</b></div></div><table')
+INDEX_HTML = INDEX_HTML.replace('<div class="section"><button class="gold" onclick="openModal', '<div class="section"><div class="travel"><select id="channel-${a}"><option value="1">Kênh 1</option><option value="2">Kênh 2</option></select><button onclick="changeChannel(\'${a}\')">Đổi kênh</button></div></div><div class="section"><button class="gold" onclick="openModal')
+INDEX_HTML = INDEX_HTML.replace("$('tuvi-'+a).textContent=x.tuvi_percent==null?'-':Number(x.tuvi_percent).toFixed(2)+'%'", "$('tuvi-'+a).textContent=x.tuvi_remaining==null?'-':Number(x.tuvi_remaining).toFixed(2)+'%'")
+INDEX_HTML = INDEX_HTML.replace("$('level-'+a).textContent=x.realm||'-'", "$('level-'+a).textContent=x.level==null?'-':x.level")
+INDEX_HTML = INDEX_HTML.replace("$('map-'+a).textContent=x.map||'-'", "$('map-'+a).textContent=(x.map||'-')+' · '+(x.position?x.position.x+','+x.position.y:'-');$('pos-'+a).textContent=x.position?x.position.x+','+x.position.y:'-';$('channel-'+a).textContent=x.channel||'-';$('channel-'+a).value=x.channel||1")
+INDEX_HTML = INDEX_HTML.replace("window.goMap=async a=>", "window.changeChannel=async a=>{try{await api('/api/channel/'+encodeURIComponent(a)+'/'+$('channel-'+a).value,{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.goMap=async a=>")
 
 # Legacy compact dashboard kept for reference. The modal dashboard above is the active page.
 LEGACY_HTML = r'''<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VBVD Control</title><style>
