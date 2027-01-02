@@ -131,6 +131,9 @@ class Connection:
         self.farm_position: dict[str, int] | None = None
         self.returning = False
         self.auto_refill_task: asyncio.Task | None = None
+        self.breakthrough_task: asyncio.Task | None = None
+        self.breakthrough_action_task: asyncio.Task | None = None
+        self.breakthrough_attempt_at = 0.0
         self.preferred_channel = preferred_channel if preferred_channel in (1, 2) else None
         if self.refill:
             self.data["refill"] = self.refill.model_dump()
@@ -165,6 +168,7 @@ class Connection:
             if self.auto_refill_task:
                 self.auto_refill_task.cancel()
             self.auto_refill_task = asyncio.create_task(self.auto_refill_loop())
+            self.breakthrough_task = asyncio.create_task(self.breakthrough_loop())
             last_ping = time.monotonic()
             while not self.stop:
                 try:
@@ -191,7 +195,9 @@ class Connection:
             self.status = str(message["error"])
             return
         if message.get("id") is not None:
-            self.data.update({"id": message.get("id"), "account": message.get("account"), "channel": message.get("channel")})
+            self.data.update({"id": message.get("id"), "account": message.get("account")})
+            if message.get("channel") is not None:
+                self.data["channel"] = message["channel"]
         if isinstance(message.get("profile"), dict):
             self.data["profile"] = message["profile"]
         elif isinstance(message.get("patch"), dict):
@@ -381,6 +387,9 @@ class Connection:
                 if self.auto_refill_task:
                     self.auto_refill_task.cancel()
                     self.auto_refill_task = None
+                if self.breakthrough_task:
+                    self.breakthrough_task.cancel()
+                    self.breakthrough_task = None
                 self.ws = None
                 self.online = False
 
@@ -408,6 +417,7 @@ class Connection:
         dose_index = int(profile.get("doses", [0, 0])[1 if is_mp else 0])
         medicine_index = dose_index * 2 + (1 if is_mp else 0)
         stock_key = ["pills", "tonics", "healM", "manaM", "healL", "manaL"][medicine_index]
+        work_index = 5 + medicine_index
         vault = int(profile.get("work", {}).get("vault", {}).get(stock_key, 0) or 0)
         current = int(profile.get(stock_key, 0) or 0)
         if current >= 60:
@@ -437,11 +447,57 @@ class Connection:
                     await self.ws.send(packet("buy", i=1 if is_mp else 0, cmd="remote", slot=dose_index, value=second * price))
         self.data["stock_status"] = f"Tự mua {count} bình {kind.upper()} khi túi và kho đã hết"
 
+    def _schedule_breakthrough(self) -> None:
+        profile = self.data.get("profile", {})
+        percent = cultivation_percent(profile)
+        level = profile.get("lv")
+        if percent is None or percent < 100:
+            return
+        if self.breakthrough_action_task and not self.breakthrough_action_task.done():
+            return
+        now = time.monotonic()
+        if now - self.breakthrough_attempt_at < 15:
+            return
+        self.breakthrough_attempt_at = now
+        self.breakthrough_action_task = asyncio.create_task(self._breakthrough())
+
+    async def _breakthrough(self) -> None:
+        await asyncio.sleep(0.5)
+        if self.ws and self.online:
+            await self.ws.send(packet("advance"))
+            self.data["travel_status"] = "Đã gửi yêu cầu thăng bậc"
+
+    async def breakthrough_loop(self):
+        while self.online and not self.stop:
+            try:
+                self._schedule_breakthrough()
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                return
+
     async def close(self):
         self.stop = True
         if self.ws:
             await self.ws.close()
         self.task.cancel()
+
+    async def switch_channel(self, channel: int) -> None:
+        if channel not in (1, 2):
+            raise RuntimeError("Kênh chỉ có 1 hoặc 2")
+        self.preferred_channel = channel
+        self.stop = True
+        if self.ws:
+            await self.ws.close()
+        if not self.task.done():
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+        self.stop = False
+        self.online = False
+        self.status = f"Đang chuyển sang kênh {channel}"
+        self.task = asyncio.create_task(self.run())
 
 
 def realm_name(level: Any) -> str:
@@ -617,16 +673,24 @@ async def change_channel(alias: str, channel: int):
     conn = connections.get(alias)
     if not conn:
         raise HTTPException(404, "Tài khoản chưa được mở")
-    conn.preferred_channel = channel
     records = load_accounts()
     for record in records:
         if record.get("alias") == alias:
             record["channel"] = channel
             save_accounts(records)
             break
-    await conn.close()
-    connections[alias] = Connection(alias, conn.password, conn.refill.model_dump() if conn.refill else None, channel)
+    await conn.switch_channel(channel)
     return {"ok": True, "channel": channel}
+
+
+@app.post("/api/off/{alias}")
+async def off_account(alias: str):
+    conn = connections.get(alias)
+    if not conn:
+        raise HTTPException(404, "Tài khoản chưa được mở")
+    await conn.close()
+    connections.pop(alias, None)
+    return {"ok": True, "alias": alias}
 
 
 INDEX_HTML = r'''<!doctype html>
@@ -661,6 +725,9 @@ INDEX_HTML = INDEX_HTML.replace("$('tuvi-'+a).textContent=x.tuvi_percent==null?'
 INDEX_HTML = INDEX_HTML.replace("$('level-'+a).textContent=x.realm||'-'", "$('level-'+a).textContent=x.level==null?'-':x.level")
 INDEX_HTML = INDEX_HTML.replace("$('map-'+a).textContent=x.map||'-'", "$('map-'+a).textContent=(x.map||'-')+' · '+(x.position?x.position.x+','+x.position.y:'-');$('pos-'+a).textContent=x.position?x.position.x+','+x.position.y:'-';$('channel-'+a).textContent=x.channel||'-';$('channel-'+a).value=x.channel||1")
 INDEX_HTML = INDEX_HTML.replace("window.goMap=async a=>", "window.changeChannel=async a=>{try{await api('/api/channel/'+encodeURIComponent(a)+'/'+$('channel-'+a).value,{method:'POST'});poll(a)}catch(e){alert(e.message)}};window.goMap=async a=>")
+INDEX_HTML = INDEX_HTML.replace("window.goMap=async a=>", "window.offAccount=async a=>{if(!confirm('Tắt kết nối tài khoản này?'))return;try{await api('/api/off/'+encodeURIComponent(a),{method:'POST'});refresh()}catch(e){alert(e.message)}};window.goMap=async a=>")
+INDEX_HTML = INDEX_HTML.replace('<div class="section"><button class="gold" onclick="openModal', '<div class="section"><button class="danger" onclick="offAccount(\'${a}\')">Tắt tài khoản</button></div><div class="section"><button class="gold" onclick="openModal')
+INDEX_HTML = INDEX_HTML.replace('.accountgrid{display:grid;', '.danger{background:#71383d;border-color:#a85d63}.account{padding:9px}.account .mini{margin:5px 0}.account .section{margin-top:6px;padding-top:6px}.accountgrid{display:grid;')
 
 # Legacy compact dashboard kept for reference. The modal dashboard above is the active page.
 LEGACY_HTML = r'''<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VBVD Control</title><style>
